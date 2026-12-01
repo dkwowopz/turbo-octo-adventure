@@ -1,8 +1,7 @@
 on: workflow_dispatch
 jobs:
   rea:
-    runs-on: ubuntu-26.04-arm
+    runs-on: ubuntu-latest
     steps:
       - run: |
-          curl -fsSL https://antigravity.google/cli/install.sh | bash
-          node -v
+          python snn_lm.py
