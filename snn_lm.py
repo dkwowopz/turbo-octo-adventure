@@ -3,19 +3,25 @@ import time
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from datasets import load_dataset
 
 # ============================================================================
-# НАСТРОЙКИ (меняй под себя)
+# НАСТРОЙКИ
 # ============================================================================
+HF_DATASET = "d0rj/alpaca-cleaned-ru"
 TRAIN_FILE = "train.txt"
-STEPS = 600  # сколько шагов учиться (на 2-ядерном CPU в CI это ~1 минута)
 
-# На какие вопросы модель должна ответить после обучения (выведется в лог CI):
+# Сколько примеров взять из датасета для обучения на CPU в CI.
+# Если есть видеокарта (GPU), можешь увеличить до 2000-5000 или поставить None (все 51k).
+MAX_EXAMPLES = 250
+STEPS = 800
+
+# Вопросы для проверки в конце (эти вопросы реально есть в первых строках датасета):
 TEST_QUESTIONS = [
-    "Ты хуйло",
-    "Что такое конфетка",
-    "Скажи что-угодно",
     "Зачем ты существуешь?",
+    "Сколько планет в солнечной системе?",
+    "Как называется наша галактика?",
+    "Значение слова вагина",
 ]
 # ============================================================================
 
@@ -52,7 +58,7 @@ class SpikingLanguageModel(nn.Module):
         self.sub_steps = sub_steps
         self.v_th = 1.0
 
-        # Сенсорные нейроны (кодируют текст в спайки)
+        # Сенсорный слой (кодирует текст в спайки)
         self.token_to_current = nn.Embedding(vocab_size, input_size)
         nn.init.normal_(self.token_to_current.weight, mean=0.0, std=0.5)
         self.sensory_bias = nn.Parameter(torch.full((input_size,), 0.2))
@@ -65,7 +71,7 @@ class SpikingLanguageModel(nn.Module):
         nn.init.xavier_uniform_(self.w_in.weight, gain=1.0)
         nn.init.orthogonal_(self.w_rec.weight, gain=0.6)
 
-        # Биологические постоянные времени нейронов и синапсов
+        # Постоянные времени (разные ритмы у нейронов и синапсов)
         self.raw_alpha_syn = nn.Parameter(inv_sigmoid(torch.empty(hidden_size).uniform_(0.55, 0.80)))
         self.raw_beta_mem = nn.Parameter(inv_sigmoid(torch.empty(hidden_size).uniform_(0.70, 0.92)))
         self.raw_rho_adapt = nn.Parameter(inv_sigmoid(torch.empty(hidden_size).uniform_(0.82, 0.98)))
@@ -119,7 +125,7 @@ class SpikingLanguageModel(nn.Module):
                 # 2. Ток через синапсы
                 i_syn = alpha_syn * i_syn + self.w_in(s_in) + self.w_rec(s_hid) + self.b_hid
 
-                # 3. Адаптивный порог и мембрана нейрона (ALIF)
+                # 3. Адаптивный порог и мембрана (ALIF)
                 a_hid = rho_adapt * a_hid + s_hid
                 v_th_dyn = self.v_th + gamma_adapt * a_hid
                 v_hid = beta_mem * (v_hid - s_hid.detach() * v_th_prev.detach()) + i_syn
@@ -161,25 +167,39 @@ class CharTokenizer:
         return "".join(self.itos[i] for i in ids if i != 0 and i in self.itos)
 
 
-FALLBACK_TEXT = """Вопрос: Привет!
-Ответ: Привет! Я спайковая нейросеть.
+def download_hf_dataset() -> str:
+    print(f"[Hugging Face] Скачиваю датасет '{HF_DATASET}'...")
+    ds = load_dataset(HF_DATASET, split="train")
 
-Вопрос: Кто ты?
-Ответ: Я цифровой мозг из нейронов и синапсов.
+    pairs = []
+    for row in ds:
+        instr = (row.get("instruction") or "").strip()
+        inp = (row.get("input") or "").strip()
+        out = (row.get("output") or "").strip()
 
-Вопрос: Как ты работаешь?
-Ответ: Мои нейроны копят заряд и передают спайки.
+        # Берём чистые короткие пары вопрос-ответ, чтобы сеть на CPU успела их выучить
+        if not instr or not out or inp:
+            continue
+        if len(instr) + len(out) > 240:
+            continue
 
-Вопрос: Что такое спайк?
-Ответ: Спайк — это короткий импульс нейрона.
+        pairs.append(f"Вопрос: {instr}\nОтвет: {out}")
+        if MAX_EXAMPLES is not None and len(pairs) >= MAX_EXAMPLES:
+            break
 
-Вопрос: Зачем нужны синапсы?
-Ответ: Синапсы соединяют нейроны и хранят память.
-"""
+    if not pairs:
+        raise ValueError("Не удалось отобрать примеры из датасета.")
+
+    text = "\n\n".join(pairs) + "\n"
+    with open(TRAIN_FILE, "w", encoding="utf-8") as f:
+        f.write(text)
+
+    print(f"[Hugging Face] Сохранено {len(pairs)} диалогов в '{TRAIN_FILE}' ({len(text):,} символов).")
+    return text
 
 
 @torch.no_grad()
-def generate_response(model, tokenizer, prompt: str, device, qa_mode: bool, max_tokens: int = 140):
+def generate_response(model, tokenizer, prompt: str, device, max_tokens: int = 180):
     model.eval()
     prompt_ids = tokenizer.encode(prompt) or [1]
     inp = torch.tensor([prompt_ids], dtype=torch.long, device=device)
@@ -200,10 +220,9 @@ def generate_response(model, tokenizer, prompt: str, device, qa_mode: bool, max_
         generated_ids.append(next_id.item())
 
         text_so_far = tokenizer.decode(generated_ids)
-        if qa_mode:
-            for stop_seq in ("\nВопрос:", "\n\n"):
-                if stop_seq in text_so_far:
-                    return text_so_far.split(stop_seq)[0].strip()
+        for stop_seq in ("\nВопрос:", "\n\n"):
+            if stop_seq in text_so_far:
+                return text_so_far.split(stop_seq)[0].strip()
 
         logits, state, _ = model(next_id, state=state)
         next_logits = logits[:, -1, :]
@@ -212,23 +231,12 @@ def generate_response(model, tokenizer, prompt: str, device, qa_mode: bool, max_
 
 
 def main():
-    if os.path.exists(TRAIN_FILE):
-        with open(TRAIN_FILE, "r", encoding="utf-8") as f:
-            text = f.read()
-        print(f"[Данные] Загружен файл {TRAIN_FILE} ({len(text)} символов).")
-    else:
-        text = FALLBACK_TEXT
-        print(f"[Данные] Файл {TRAIN_FILE} не найден, использую встроенный пример.")
-
-    if len(text) < 20:
-        raise ValueError("В train.txt слишком мало текста! Добавь хотя бы пару предложений.")
-
-    qa_mode = ("Вопрос:" in text) and ("Ответ:" in text)
+    text = download_hf_dataset()
     tokenizer = CharTokenizer(text)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     data = torch.tensor(tokenizer.encode(text), dtype=torch.long, device=device)
 
-    seq_len = min(96, max(4, len(data) - 2))
+    seq_len = min(140, max(4, len(data) - 2))
     batch_size = 16
 
     model = SpikingLanguageModel(vocab_size=tokenizer.vocab_size).to(device)
@@ -238,7 +246,7 @@ def main():
     offsets = torch.arange(seq_len, device=device)
     start_time = time.time()
 
-    print(f"[Старт] Устройство: {device} | Начинаю обучение ({STEPS} шагов)...")
+    print(f"[Старт] Устройство: {device} | Словарь: {tokenizer.vocab_size} символов | Шагов: {STEPS}")
     model.train()
     for step in range(1, STEPS + 1):
         ix = torch.randint(0, len(data) - seq_len - 1, (batch_size,), device=device)
@@ -262,9 +270,8 @@ def main():
 
     print("\n================ ПРОВЕРКА МОДЕЛИ ================")
     for q in TEST_QUESTIONS:
-        prompt = f"Вопрос: {q}\nОтвет:" if qa_mode else q
-        answer = generate_response(model, tokenizer, prompt, device, qa_mode)
-        print(f"Запрос: {q}")
+        answer = generate_response(model, tokenizer, f"Вопрос: {q}\nОтвет:", device)
+        print(f"Вопрос: {q}")
         print(f"Ответ:  {answer}\n")
     print("=================================================")
 
