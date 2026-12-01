@@ -5,5 +5,5 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: |
-          pip install torch numpy
+          pip install torch numpy datasets
           python -u snn_lm.py
