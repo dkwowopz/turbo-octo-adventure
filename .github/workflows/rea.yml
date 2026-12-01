@@ -3,5 +3,6 @@ jobs:
   rea:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
       - run: |
           python snn_lm.py
